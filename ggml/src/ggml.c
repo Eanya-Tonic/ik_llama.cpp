@@ -50,6 +50,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef GGML_NUMA
+bool ggml_compute_forward_wrapper_simple(struct ggml_tensor * tensor);
+#endif
+
 #if defined(__ARM_FEATURE_SVE)
 int ggml_sve_cnt_b = 0;
 #endif
@@ -20766,6 +20770,20 @@ static bool ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 #endif
     return skip_next;
 }
+
+#ifdef GGML_NUMA
+// wrapper to expose static function for NUMA backend
+bool ggml_compute_forward_wrapper_simple(struct ggml_tensor * tensor) {
+    struct ggml_compute_params params = {
+        /*.ith   =*/ 0,
+        /*.nth   =*/ 1,
+        /*.wsize =*/ 0,
+        /*.wdata =*/ NULL,
+        /*.shared=*/ NULL,  // 单节点计算，不需要 shared 状态
+    };
+    return ggml_compute_forward(&params, tensor, NULL);
+}
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 

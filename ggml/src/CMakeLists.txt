@@ -1105,7 +1105,7 @@ if (GGML_NUMA)
 
     # 向上层暴露变量，让父目录链接
     set(GGML_NUMA_BACKEND ggml-backend-numa PARENT_SCOPE)
-    set(GGML_NUMA_DEF     GGML_USE_NUMA      PARENT_SCOPE)
+    set(GGML_NUMA_DEF     GGML_NUMA      PARENT_SCOPE)
 endif()
 
 function(get_flags CCID CCVER)

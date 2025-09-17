@@ -265,6 +265,6 @@ endif()
 
 # 把子目录传来的变量用掉
 if (GGML_NUMA_BACKEND)
-    target_link_libraries(ggml PRIVATE ${GGML_NUMA_BACKEND})
+    target_link_libraries(ggml PUBLIC ${GGML_NUMA_BACKEND})
     target_compile_definitions(ggml PRIVATE ${GGML_NUMA_DEF})
 endif()
