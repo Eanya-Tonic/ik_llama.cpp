@@ -161,6 +161,7 @@ set   (GGML_METAL_MACOSX_VERSION_MIN "" CACHE STRING
 set   (GGML_METAL_STD "" CACHE STRING       "ggml: metal standard version (-std flag)")
 option(GGML_OPENMP                          "ggml: use OpenMP"                                ON)
 option(GGML_RPC                             "ggml: use RPC"                                   OFF)
+option(GGML_NUMA                          "ggml: Enable NUMA backend"                                 OFF)
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)
 option(GGML_SYCL_F16                        "ggml: use 16 bit floats for sycl calculations"   OFF)
 set   (GGML_SYCL_TARGET "INTEL" CACHE STRING
@@ -260,4 +261,10 @@ if (GGML_STANDALONE)
 
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ggml.pc
         DESTINATION share/pkgconfig)
+endif()
+
+# 把子目录传来的变量用掉
+if (GGML_NUMA_BACKEND)
+    target_link_libraries(ggml PRIVATE ${GGML_NUMA_BACKEND})
+    target_compile_definitions(ggml PRIVATE ${GGML_NUMA_DEF})
 endif()

@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 #include "ggml-rpc.h"
+#include "ggml-backend-numa.h"
 
 #include <cassert>
 #include <climits>
@@ -503,6 +504,9 @@ GGML_CALL static void ggml_backend_registry_init(void) {
 #endif
 #ifdef GGML_USE_RPC
     ggml_backend_rpc_reg_devices();
+#endif
+#ifdef GGML_USE_NUMA
+    ggml_backend_register("NUMA", ggml_backend_numa_init, ggml_backend_numa_buffer_type(), NULL);
 #endif
 }
 
