@@ -224,7 +224,8 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-metal.h
     include/ggml-rpc.h
     include/ggml-sycl.h
-    include/ggml-vulkan.h)
+    include/ggml-vulkan.h
+    include/ggml-backend-numa.h)
 
 set_target_properties(ggml PROPERTIES PUBLIC_HEADER "${GGML_PUBLIC_HEADERS}")
 #if (GGML_METAL)
@@ -263,8 +264,6 @@ if (GGML_STANDALONE)
         DESTINATION share/pkgconfig)
 endif()
 
-# 把子目录传来的变量用掉
-if (GGML_NUMA_BACKEND)
-    target_link_libraries(ggml PUBLIC ${GGML_NUMA_BACKEND})
-    target_compile_definitions(ggml PRIVATE ${GGML_NUMA_DEF})
+if (GGML_NUMA)
+    target_compile_definitions(ggml PUBLIC GGML_NUMA)
 endif()

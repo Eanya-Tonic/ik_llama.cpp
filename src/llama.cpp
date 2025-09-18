@@ -48,6 +48,10 @@
 #  include "ggml-metal.h"
 #endif
 
+#ifdef GGML_NUMA
+#include "ggml-backend-numa.h"
+#endif
+
 // TODO: replace with ggml API call
 #define QK_K 256
 #define QK_IQ1BN 64
@@ -19860,6 +19864,16 @@ struct llama_context * llama_new_context_with_model(
                 }
                 ctx->backends.push_back(backend);
             }
+        }
+#endif
+#ifdef GGML_NUMA
+        // 初始化 NUMA backend
+        ggml_backend_t backend_numa = ggml_backend_numa_init("", nullptr);
+        if (backend_numa != nullptr) {
+            LLAMA_LOG_INFO("%s: initialized NUMA backend\n", __func__);
+            ctx->backends.push_back(backend_numa);
+        } else {
+            LLAMA_LOG_WARN("%s: failed to initialize NUMA backend, falling back to CPU\n", __func__);
         }
 #endif
         ctx->backend_cpu = ggml_backend_cpu_init();

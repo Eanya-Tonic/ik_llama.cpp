@@ -466,6 +466,11 @@ extern "C" GGML_CALL int ggml_backend_cann_reg_devices(void);
 #ifdef GGML_USE_RPC
 extern "C" GGML_CALL void ggml_backend_rpc_reg_devices(void);
 #endif
+#ifdef GGML_NUMA
+// 前向声明初始化函数（不调用，只取地址）
+extern "C" ggml_backend_t ggml_backend_numa_init(const char * params, void * user_data);
+extern "C" ggml_backend_buffer_type_t ggml_backend_numa_buffer_type(void);
+#endif
 
 GGML_CALL static void ggml_backend_registry_init(void) {
     static bool initialized = false;
@@ -506,6 +511,7 @@ GGML_CALL static void ggml_backend_registry_init(void) {
     ggml_backend_rpc_reg_devices();
 #endif
 #ifdef GGML_NUMA
+    // 注册时传入函数指针，而不是调用函数
     ggml_backend_register("NUMA", ggml_backend_numa_init, ggml_backend_numa_buffer_type(), NULL);
 #endif
 }

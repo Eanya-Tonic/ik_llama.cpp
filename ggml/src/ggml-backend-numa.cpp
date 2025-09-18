@@ -1,5 +1,6 @@
 #include "ggml-backend-numa.h"
 #include "ggml.h"
+#include "ggml-backend-impl.h"
 #include <numa.h>
 #include <numaif.h>
 #include <pthread.h>
@@ -13,6 +14,42 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <mutex>
+#include <memory>
+
+#define GGML_OBJECT_SIZE (16 * 1024)
+
+#include <atomic>
+
+typedef bool (*ggml_abort_callback)(void * data);
+
+struct ggml_compute_state_shared {
+    const struct ggml_cgraph * cgraph;
+    const struct ggml_cplan * cplan;
+
+    int n_threads;
+
+    // synchronization primitives
+    std::atomic<int> n_barrier;
+    std::atomic<int> n_barrier_passed;
+
+    ggml_abort_callback abort_callback;
+    void * abort_callback_data;
+
+    std::atomic<int> current_chunk;
+
+    enum ggml_status ec;
+};
+
+static ggml_guid_t ggml_backend_numa_guid(void) {
+    static ggml_guid guid = {
+        0x9e, 0x23, 0xfa, 0x4f, 0x8c, 0xe1, 0x4f, 0xd0,
+        0xa9, 0x5a, 0x4b, 0x1a, 0x8f, 0x3e, 0x17, 0x42
+    };
+    return &guid;
+}
+
+thread_local int current_numa_node = -1;
 
 // ========= 工具函数 =========
 
@@ -51,6 +88,7 @@ enum class ThreadStatus {
 struct A_ThreadState {
     std::atomic<int> curr{0};
     int end = 0;
+    int thread_id = 0;
     std::atomic<ThreadStatus> status{ThreadStatus::WAITING};
 };
 
@@ -71,6 +109,8 @@ struct ggml_backend_numa_context {
 
     // 任务函数
     std::function<void(int)> compute_func;
+    std::function<void(int, int)> current_compute_func;   // 第二参数 = thread_id
+    std::mutex work_mutex; // 可选：保护函数切换（如果未来支持并发图）
 
     ~ggml_backend_numa_context() {
         for (int i = 0; i < max_threads; ++i) {
@@ -96,26 +136,35 @@ struct ggml_backend_numa_context {
         cpu_to_node.resize(num_cpus);
         node_to_first_cpu.resize(numa_nodes, -1);
 
-        // 读取每个 CPU 所属的 NUMA node
+        // 读取每个 CPU 的 NUMA node
         for (int i = 0; i < num_cpus; ++i) {
-            int node = numa_node_of_cpu(i);
-            cpu_to_node[i] = node;
-            if (node >= 0 && node < numa_nodes && node_to_first_cpu[node] == -1) {
-                node_to_first_cpu[node] = i;
+            int node_id = numa_node_of_cpu(i);
+            cpu_to_node[i] = node_id;
+            if (node_id >= 0 && node_id < numa_nodes && node_to_first_cpu[node_id] == -1) {
+                node_to_first_cpu[node_id] = i;
             }
         }
 
-        // 如果环境变量指定 node，就用它
-        if (const char* p = getenv("GGML_NUMA_NODE")) {
-            node = atoi(p);
+        // 从 LK_THREADS 获取线程数
+        int num_threads = num_cpus / 2; // 默认值
+        const char* env_threads = getenv("LK_THREADS");
+        if (env_threads != nullptr) {
+            bool is_valid = true;
+            for (const char* p = env_threads; *p != '\0'; ++p) {
+                if (!std::isdigit(static_cast<unsigned char>(*p))) {
+                    is_valid = false;
+                    break;
+                }
+            }
+            if (is_valid) {
+                num_threads = std::atoi(env_threads);
+                fprintf(stderr, "[NUMA] Using LK_THREADS=%d\n", num_threads);
+            }
         }
 
-        // 默认线程数 = 该 node 上的 CPU 数
-        int cpus_in_node = 0;
-        for (int i = 0; i < num_cpus; ++i) {
-            if (cpu_to_node[i] == node) ++cpus_in_node;
-        }
-        max_threads = cpus_in_node > 0 ? cpus_in_node : 1;
+        // 限制最大线程数
+        max_threads = num_threads < numa_nodes ? numa_nodes : num_threads;
+        max_threads = max_threads > num_cpus - 2 ? num_cpus - 2 : max_threads;
 
         // 创建线程状态
         thread_state.resize(max_threads);
@@ -123,32 +172,63 @@ struct ggml_backend_numa_context {
             thread_state[i] = new A_ThreadState();
         }
 
-        // 启动工作线程，绑定到该 node 的 CPU
-        workers.reserve(max_threads);
-        int cpu_idx = 0;
-        for (int i = 0; i < num_cpus && cpu_idx < max_threads; ++i) {
-            if (cpu_to_node[i] == node) {
-                workers.emplace_back(&ggml_backend_numa_context::worker_thread, this, cpu_idx, i);
-                ++cpu_idx;
+        // 按 node 分配线程
+        std::vector<std::vector<int>> node_cpus(numa_nodes);
+        for (int i = 0; i < num_cpus; ++i) {
+            int node_id = cpu_to_node[i];
+            if (node_id >= 0 && node_id < numa_nodes) {
+                node_cpus[node_id].push_back(i);
             }
         }
 
-        fprintf(stderr, "[NUMA] Backend initialized on node %d with %d threads\n", node, max_threads);
+        workers.reserve(max_threads);
+        int tid = 0;
+        int base = max_threads / numa_nodes;
+        int remain = max_threads % numa_nodes;
+
+        for (int nid = 0; nid < numa_nodes && tid < max_threads; ++nid) {
+            int n = base + (nid < remain);
+            int n_assigned = 0;
+            for (int cpu_id : node_cpus[nid]) {
+                if (n_assigned >= n || tid >= max_threads) break;
+                fprintf(stderr, "[NUMA] Creating worker thread %d on CPU %d (node %d)\n", tid, cpu_id, nid);
+                workers.emplace_back(&ggml_backend_numa_context::worker_thread, this, tid, cpu_id);
+                tid++;
+                n_assigned++;
+            }
+        }
+
+        fprintf(stderr, "[NUMA] Backend initialized with %d threads across %d nodes\n", max_threads, numa_nodes);
     }
 
     void worker_thread(int thread_id, int cpu_id) {
-        // 绑定 CPU 和内存策略
+        current_numa_node = numa_node_of_cpu(cpu_id);
+        if (current_numa_node < 0) current_numa_node = 0;
+
+        fprintf(stderr, "[NUMA] Worker thread %d started, binding to CPU %d, node %d\n", thread_id, cpu_id, current_numa_node);
+
         bind_to_cpu(cpu_id);
-        set_numa_mempolicy(node);
+        set_numa_mempolicy(current_numa_node);
+
+        auto last_work_time = std::chrono::steady_clock::now();
 
         while (true) {
             ThreadStatus status = thread_state[thread_id]->status.load(std::memory_order_acquire);
             if (status == ThreadStatus::WORKING) {
                 process_tasks(thread_id);
+                last_work_time = std::chrono::steady_clock::now(); // 重置空闲计时
             } else if (status == ThreadStatus::EXIT) {
                 break;
             } else {
-                std::this_thread::yield();
+                // 智能等待：忙等 50ms，之后 sleep 降低功耗
+                auto now = std::chrono::steady_clock::now();
+                auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_work_time).count();
+
+                if (idle_ms < 50) {
+                    std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
             }
         }
     }
@@ -157,35 +237,53 @@ struct ggml_backend_numa_context {
         while (true) {
             int task_id = thread_state[thread_id]->curr.fetch_add(1, std::memory_order_acq_rel);
             if (task_id >= thread_state[thread_id]->end) break;
-            if (compute_func) compute_func(task_id);
+
+            // 调用 ctx 中保存的函数 —— 真正在 worker 线程中执行！
+            if (current_compute_func) {
+                current_compute_func(task_id, thread_id);   // 把 thread_id 带上
+                //fprintf(stderr, "[NUMA] Thread %d processing task %d, func=%s\n", thread_id, task_id, current_compute_func ? "set" : "NULL");
+            }
         }
-
-        // 简单 work-stealing：尝试偷同 node 其他线程的任务（可选，先不实现复杂版）
-        // LKTransformer 有跨线程偷，我们先专注基础功能
-
         thread_state[thread_id]->status.store(ThreadStatus::WAITING, std::memory_order_release);
     }
 
-    void do_work(int nth, std::function<void(int)> func) {
-        compute_func = std::move(func);
+    // 1. 改签名
+    void do_work(int nth, std::function<void(int, int)> func) {
+        {
+            std::lock_guard<std::mutex> lock(work_mutex);
+            current_compute_func = [func](int task_id, int t) {
+                func(task_id, t);
+            };
+        }
 
-        int base = nth / max_threads;
-        int remain = nth % max_threads;
-
-        int begin = 0, end = 0;
-        for (int i = 0; i < max_threads; ++i) {
-            begin = end;
-            end = begin + base + (i < remain);
-            if (begin < end) {
-                thread_state[i]->curr.store(begin, std::memory_order_relaxed);
-                thread_state[i]->end = end;
+        if (nth == 1) {
+            // 特殊模式：所有线程一起执行同一个任务（task_id=0）
+            for (int i = 0; i < max_threads; ++i) {
+                thread_state[i]->curr.store(0, std::memory_order_relaxed);
+                thread_state[i]->end = 1; // 只执行一次
+                thread_state[i]->thread_id = i;
                 thread_state[i]->status.store(ThreadStatus::WORKING, std::memory_order_release);
-            } else {
-                thread_state[i]->status.store(ThreadStatus::WAITING, std::memory_order_release);
+            }
+        } else {
+            // 原逻辑：分多个任务
+            int base = nth / max_threads;
+            int remain = nth % max_threads;
+            int begin = 0, end = 0;
+            for (int i = 0; i < max_threads; ++i) {
+                begin = end;
+                end = begin + base + (i < remain);
+                if (begin < end) {
+                    thread_state[i]->curr.store(begin, std::memory_order_relaxed);
+                    thread_state[i]->end = end;
+                    thread_state[i]->thread_id = i;
+                    thread_state[i]->status.store(ThreadStatus::WORKING, std::memory_order_release);
+                } else {
+                    thread_state[i]->status.store(ThreadStatus::WAITING, std::memory_order_release);
+                }
             }
         }
 
-        // 等待所有线程完成
+        // 等待全部结束
         for (int i = 0; i < max_threads; ++i) {
             while (thread_state[i]->status.load(std::memory_order_acquire) == ThreadStatus::WORKING) {
                 std::this_thread::yield();
@@ -231,20 +329,30 @@ static void numa_buf_clear(ggml_backend_buffer_t buf, uint8_t value) {
 }
 
 static struct ggml_backend_buffer_i numa_buffer_i = {
-    .get_name      = numa_buf_name,
-    .free_buffer   = numa_buf_free,
-    .get_base      = numa_buf_get_base,
-    .init_tensor   = numa_buf_init_tensor,
-    .memset_tensor = numa_buf_memset_tensor,
-    .set_tensor    = numa_buf_set_tensor,
-    .get_tensor    = numa_buf_get_tensor,
-    .cpy_tensor    = numa_buf_cpy_tensor,
-    .clear         = numa_buf_clear,
-    .reset         = [](ggml_backend_buffer_t buf) { GGML_UNUSED(buf); },
+    numa_buf_name,
+    numa_buf_free,
+    numa_buf_get_base,
+    numa_buf_init_tensor,
+    numa_buf_memset_tensor,
+    numa_buf_set_tensor,
+    numa_buf_get_tensor,
+    numa_buf_cpy_tensor,
+    numa_buf_clear,
+    [](ggml_backend_buffer_t buf) { GGML_UNUSED(buf); }
 };
 
 static ggml_backend_buffer_t numa_buf_alloc(ggml_backend_buffer_type_t buft, size_t size) {
-    int node = (int)(intptr_t)buft->context;
+    // 使用当前线程的本地 NUMA node
+    int node = current_numa_node;
+    if (node < 0) {
+        // 如果不在 worker 线程中，从环境变量获取
+        if (const char* p = getenv("GGML_NUMA_NODE")) {
+            node = atoi(p);
+        } else {
+            node = 0;
+        }
+    }
+
     void * base = numa_alloc_onnode(size, node);
     if (!base) {
         fprintf(stderr, "[NUMA] Failed to allocate %zu bytes on node %d\n", size, node);
@@ -273,23 +381,38 @@ static bool numa_buft_is_host(ggml_backend_buffer_type_t buft) {
 }
 
 static struct ggml_backend_buffer_type_i numa_buft_i = {
-    .get_name        = numa_buft_name,
-    .alloc_buffer    = numa_buf_alloc,
-    .get_alignment   = numa_buft_get_alignment,
-    .get_max_size    = numa_buft_get_max_size,
-    .get_alloc_size  = numa_buft_get_alloc_size,
-    .is_host         = numa_buft_is_host,
+    numa_buft_name,
+    numa_buf_alloc,
+    numa_buft_get_alignment,
+    numa_buft_get_max_size,
+    numa_buft_get_alloc_size,
+    numa_buft_is_host,
 };
 
-static struct ggml_backend_buffer_type numa_buft = {
-    .iface = numa_buft_i,
-    .context = (void *)(intptr_t)0,
-};
+static struct ggml_backend_buffer_type * get_numa_buft(int node) {
+    static struct ggml_backend_buffer_type the_buft = {
+        numa_buft_i,
+        nullptr
+    };
+    the_buft.context = (void *)(intptr_t)node;
+    return &the_buft;
+}
 
 // ========== 后端实现 ==========
 
 extern "C" bool ggml_compute_forward_wrapper_simple(struct ggml_tensor * tensor);
-
+extern "C" {
+bool ggml_compute_forward_wrapper_multi(struct ggml_tensor * tensor,
+                                        int ith, int nth,
+                                        void * wdata, size_t wsize);
+}
+extern "C" {
+bool ggml_compute_forward_pool(
+        struct ggml_tensor * tensor,
+        int ith, int nth,
+        struct ggml_compute_state_shared * shared,
+        void * wdata, size_t wsize);
+}
 static const char * numa_name(const ggml_backend_t) { return "NUMA"; }
 static void numa_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_numa_context *)backend->context;
@@ -300,13 +423,55 @@ static void numa_free(ggml_backend_t backend) {
 static enum ggml_status numa_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     auto * ctx = (ggml_backend_numa_context *)backend->context;
 
-    // 对每个节点，分发给线程计算
-    ctx->do_work(cgraph->n_nodes, [cgraph](int i) {
+    /* 线程局部工作缓冲区 */
+    thread_local std::vector<uint8_t> tl_work_buf;
+
+    /* 遍历每个节点，用所有线程并行计算它 */
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
         struct ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_is_noop(node)) return;
-        // 调用官方 compute forward（单节点计算）
-        ggml_compute_forward_wrapper_simple(node);
-    });
+        if (ggml_is_noop(node)) continue;
+
+        /* 手动分配 shared 状态，避免 atomic 的拷贝/移动问题 */
+        auto shared_ptr = std::shared_ptr<ggml_compute_state_shared>(new ggml_compute_state_shared);
+        shared_ptr->cgraph = cgraph;
+        shared_ptr->cplan = nullptr;
+        shared_ptr->n_threads = ctx->max_threads;
+        shared_ptr->n_barrier = 0;
+        shared_ptr->n_barrier_passed = 0;
+        shared_ptr->abort_callback = nullptr;
+        shared_ptr->abort_callback_data = nullptr;
+        shared_ptr->current_chunk = 0;
+        shared_ptr->ec = GGML_STATUS_SUCCESS;
+
+        /* 预估工作缓冲区大小 */
+        size_t need = ggml_nbytes(node) + sizeof(ggml_tensor) + 65536;
+        if (tl_work_buf.size() < need) {
+            tl_work_buf.resize(need);
+        }
+
+        size_t work_size = tl_work_buf.size();
+        uint8_t* work_data = tl_work_buf.data();
+
+        /* 启动所有线程并行计算这个节点 */
+        ctx->do_work(1, [node, shared_ptr, work_data, work_size, ctx](int dummy_task_id, int thread_id) {
+            GGML_UNUSED(dummy_task_id);
+
+            if (!node) {
+                fprintf(stderr, "[NUMA] ERROR: node is null in thread %d\n", thread_id);
+                return;
+            }
+
+            int ith = thread_id;
+            int nth = ctx->max_threads;
+
+            ggml_compute_forward_pool(
+                node,
+                ith, nth,
+                shared_ptr.get(),    // 👈 shared_ptr 保证生命周期
+                work_data,           // 👈 避免捕获 tl_work_buf 引用
+                work_size);
+        });
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -319,47 +484,64 @@ static ggml_backend_buffer_type_t numa_get_default_buffer_type(ggml_backend_t ba
 static bool numa_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_CPY:
-            return op->type != GGML_TYPE_IQ2_XXS &&
-                   op->type != GGML_TYPE_IQ2_XS  &&
-                   op->type != GGML_TYPE_IQ1_S   &&
-                   op->type != GGML_TYPE_IQ1_M;
+            return
+                op->type != GGML_TYPE_IQ2_XXS &&
+                op->type != GGML_TYPE_IQ2_XS  &&
+                op->type != GGML_TYPE_IQ1_S   &&
+                op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+        case GGML_OP_MUL_MAT:
+            return true;
+            //return op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == ggml_internal_get_type_traits(op->src[0]->type).vec_dot_type;
         default:
             return true;
     }
+
     GGML_UNUSED(backend);
 }
 
+
 static bool numa_supports_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    /* 只接受自己的 NUMA buffer，拒绝 CPU buffer */
     return buft == ggml_backend_numa_buffer_type();
     GGML_UNUSED(backend);
 }
 
 static struct ggml_backend_i numa_backend_i = {
-    .get_name                = numa_name,
-    .free                    = numa_free,
-    .get_default_buffer_type = numa_get_default_buffer_type,
-    .set_tensor_async        = nullptr,
-    .get_tensor_async        = nullptr,
-    .cpy_tensor_async        = nullptr,
-    .synchronize             = nullptr,
-    .graph_plan_create       = nullptr,
-    .graph_plan_free         = nullptr,
-    .graph_plan_update       = nullptr,
-    .graph_plan_compute      = nullptr,
-    .graph_compute           = numa_compute,
-    .supports_op             = numa_supports_op,
-    .supports_buft           = numa_supports_buft,
-    .offload_op              = nullptr,
-    .event_new               = nullptr,
-    .event_free              = nullptr,
-    .event_record            = nullptr,
-    .event_wait              = nullptr,
-    .event_synchronize       = nullptr,
+    numa_name,
+    numa_free,
+    numa_get_default_buffer_type,
+    nullptr, // set_tensor_async
+    nullptr, // get_tensor_async
+    nullptr, // cpy_tensor_async
+    nullptr, // synchronize
+    nullptr, // graph_plan_create
+    nullptr, // graph_plan_free
+    nullptr, // graph_plan_update
+    nullptr, // graph_plan_compute
+    numa_compute,
+    numa_supports_op,
+    numa_supports_buft,
+    nullptr, // offload_op
+    nullptr, // event_new
+    nullptr, // event_free
+    nullptr, // event_record
+    nullptr, // event_wait
+    nullptr  // event_synchronize
 };
 
 extern "C" {
 
+static std::mutex global_numa_backend_mutex;
+
 ggml_backend_t ggml_backend_numa_init(const char * params, void * user_data) {
+    static std::mutex init_mutex;
+    static ggml_backend_t cached_backend = nullptr;
+
+    std::lock_guard<std::mutex> lock(init_mutex);
+    if (cached_backend != nullptr) {
+        return cached_backend;
+    }
+
     fprintf(stderr, "[NUMA] init called\n");
     (void)params; (void)user_data;
     if (numa_available() < 0) {
@@ -379,33 +561,50 @@ ggml_backend_t ggml_backend_numa_init(const char * params, void * user_data) {
         return nullptr;
     }
 
+    // ggml_backend_t backend = (ggml_backend_t)malloc(sizeof(struct ggml_backend));
+    // if (!backend) {
+    //     fprintf(stderr, "[NUMA] malloc failed\n");
+    //     delete ctx;
+    //     return nullptr;
+    // }
+
+    // fprintf(stderr, "[NUMA] init success\n");
+
+    // cached_backend = backend;
+    // return backend;
+
     ggml_backend_t backend = (ggml_backend_t)malloc(sizeof(struct ggml_backend));
     if (!backend) {
         fprintf(stderr, "[NUMA] malloc failed\n");
         delete ctx;
         return nullptr;
     }
-    *backend = (struct ggml_backend){
-        .iface = numa_backend_i,
-        .context = ctx
-    };
-    fprintf(stderr, "[NUMA] init success\n");
+    backend->iface   = numa_backend_i;
+    backend->context = ctx;
+    backend->guid = ggml_backend_numa_guid();
     return backend;
 }
 
 ggml_backend_buffer_type_t ggml_backend_numa_buffer_type(void) {
-    fprintf(stderr, "[NUMA] buffer_type called, numa_available=%d\n", numa_available());
+    // fprintf(stderr, "[NUMA] buffer_type called, numa_available=%d\n", numa_available());
     if (numa_available() < 0) {
         fprintf(stderr, "[NUMA] numa_available < 0, returning nullptr\n");
         return nullptr;
     }
-    if (auto *p = getenv("GGML_NUMA_NODE")) {
-        int node = atoi(p);
-        fprintf(stderr, "[NUMA] GGML_NUMA_NODE=%s -> node=%d\n", p, node);
-        numa_buft.context = (void *)(intptr_t)node;
+
+    // 从环境变量获取目标 node
+    int target_node = 0;
+    if (const char* p = getenv("GGML_NUMA_NODE")) {
+        target_node = atoi(p);
     }
-    fprintf(stderr, "[NUMA] returning &numa_buft\n");
-    return &numa_buft;
+
+    // 设置 buft->context 为目标 node
+    // numa_buft.context = (void *)(intptr_t)target_node;
+    // fprintf(stderr, "[NUMA] Using target node %d\n", target_node);
+
+    // fprintf(stderr, "[NUMA] returning &numa_buft\n");
+    // return &numa_buft;
+    return get_numa_buft(target_node);
 }
 
 } // extern "C"

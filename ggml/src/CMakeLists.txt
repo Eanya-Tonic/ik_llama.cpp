@@ -1086,26 +1086,17 @@ if (GGML_NUMA)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(NUMA REQUIRED numa)
 
-    add_library(ggml-backend-numa STATIC ggml-backend-numa.cpp)
-    target_compile_definitions(ggml-backend-numa PRIVATE GGML_USE_NUMA)
-    target_include_directories(ggml-backend-numa PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-        ${NUMA_INCLUDE_DIRS})
-    target_link_libraries(ggml-backend-numa PUBLIC ${NUMA_LIBRARIES})
+    # 1. 把实现文件直接塞进 ggml 的源文件列表
+    list(APPEND GGML_SOURCES_EXTRA
+         ${CMAKE_CURRENT_SOURCE_DIR}/ggml-backend-numa.cpp)
 
-    # 关键：加上 ggml 的头文件搜索路径
-    target_include_directories(ggml-backend-numa PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>   # 当前 src 目录
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> # ggml/include 目录
-        ${NUMA_INCLUDE_DIRS})
+    # 2. 让 ggml 目标带上 NUMA 的头文件和库
+    #    （ggml 目标在脚本靠后位置才定义，因此用 target_include_directories/target_link_libraries 追加）
+    set(GGML_EXTRA_INCLUDES ${GGML_EXTRA_INCLUDES} ${NUMA_INCLUDE_DIRS})
+    set(GGML_EXTRA_LIBS     ${GGML_EXTRA_LIBS}     ${NUMA_LIBRARIES})
 
-    # 关键：加 -fPIC
-    set_target_properties(ggml-backend-numa PROPERTIES
-        POSITION_INDEPENDENT_CODE ON)
-
-    # 向上层暴露变量，让父目录链接
-    set(GGML_NUMA_BACKEND ggml-backend-numa PARENT_SCOPE)
-    set(GGML_NUMA_DEF     GGML_NUMA      PARENT_SCOPE)
+    # 3. 公开宏，保证 examples 里 #ifdef GGML_NUMA 能生效
+    list(APPEND GGML_CDEF_PUBLIC GGML_NUMA)
 endif()
 
 function(get_flags CCID CCVER)
