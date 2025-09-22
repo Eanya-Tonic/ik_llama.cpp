@@ -16,10 +16,23 @@
 #include <algorithm>
 #include <mutex>
 #include <memory>
+#include <functional>
+#include <sys/mman.h>
+#include <sys/shm.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define GGML_OBJECT_SIZE (16 * 1024)
 
-#include <atomic>
+// 新增的缓冲区结构
+struct numa_buffer {
+    void* mapped_base;          // 映射的虚拟基地址
+    size_t total_size;          // 总大小
+    std::vector<void*> node_allocs; // 各节点分配指针（用于释放）
+    std::vector<size_t> node_sizes; // 各节点分配大小
+    std::atomic<size_t> current_offset{0}; // 当前分配偏移量
+    std::mutex alloc_mutex;     // 分配锁
+};
 
 typedef bool (*ggml_abort_callback)(void * data);
 
@@ -295,11 +308,32 @@ struct ggml_backend_numa_context {
 // ========== Buffer 实现（基本不变） ==========
 
 static const char * numa_buf_name(const ggml_backend_buffer_t) { return "NUMA"; }
+// 修改后的缓冲区释放函数
 static void numa_buf_free(ggml_backend_buffer_t buf) {
-    numa_free(buf->context, buf->size);
+    auto* nbuf = (struct numa_buffer*)buf->context;
+    if (nbuf) {
+        // 释放整个映射区域
+        munmap(nbuf->mapped_base, nbuf->total_size);
+        
+        // 释放NUMA分配的内存
+        for (size_t i = 0; i < nbuf->node_allocs.size(); i++) {
+            if (nbuf->node_allocs[i]) {
+                numa_free(nbuf->node_allocs[i], nbuf->node_sizes[i]);
+            }
+        }
+        
+        delete nbuf;
+    }
 }
+
+// 修改后的获取基地址函数
 static void * numa_buf_get_base(ggml_backend_buffer_t buf) {
-    return (char *)buf->context;
+    if (!buf || !buf->context) {
+        return nullptr;
+    }
+    
+    auto* nbuf = (struct numa_buffer*)buf->context;
+    return nbuf->mapped_base;
 }
 static void numa_buf_init_tensor(ggml_backend_buffer_t buf, struct ggml_tensor * tensor) {
     GGML_UNUSED(buf); GGML_UNUSED(tensor);
@@ -342,25 +376,162 @@ static struct ggml_backend_buffer_i numa_buffer_i = {
 };
 
 static ggml_backend_buffer_t numa_buf_alloc(ggml_backend_buffer_type_t buft, size_t size) {
-    // 使用当前线程的本地 NUMA node
-    int node = current_numa_node;
-    if (node < 0) {
-        // 如果不在 worker 线程中，从环境变量获取
-        if (const char* p = getenv("GGML_NUMA_NODE")) {
-            node = atoi(p);
-        } else {
-            node = 0;
-        }
-    }
-
-    void * base = numa_alloc_onnode(size, node);
-    if (!base) {
-        fprintf(stderr, "[NUMA] Failed to allocate %zu bytes on node %d\n", size, node);
+    fprintf(stderr, "[NUMA] Allocating %zu bytes\n", size);
+    
+    // 创建NUMA缓冲区
+    auto* nbuf = new numa_buffer();
+    
+    // 统一计算带安全填充的大小
+    const size_t alignment = sysconf(_SC_PAGESIZE);
+    const size_t aligned_size = ((size + alignment - 1) / alignment) * alignment;
+    const size_t safety_padding = 2 * 1024 * 1024; // 2MB安全填充
+    const size_t total_size = aligned_size + safety_padding;
+    nbuf->total_size = total_size;
+    
+    // 获取NUMA节点数
+    int num_nodes = numa_max_node() + 1;
+    fprintf(stderr, "[NUMA] System has %d NUMA nodes\n", num_nodes);
+    
+    // 分配连续的虚拟地址空间
+    nbuf->mapped_base = mmap(NULL, total_size, PROT_READ | PROT_WRITE, 
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (nbuf->mapped_base == MAP_FAILED) {
+        fprintf(stderr, "[NUMA] Failed to allocate virtual address space\n");
+        delete nbuf;
         return nullptr;
     }
-    fprintf(stderr, "[NUMA] alloc %zu bytes on node %d\n", size, node);
-    return ggml_backend_buffer_init(buft, numa_buffer_i, base, size);
+    
+    fprintf(stderr, "[NUMA] Virtual address space allocated at %p, size=%zu\n", 
+            nbuf->mapped_base, total_size);
+    
+    // 计算每个节点的块大小
+    size_t base_chunk_size = total_size / num_nodes;
+    base_chunk_size = ((base_chunk_size + alignment - 1) / alignment) * alignment;
+    
+    size_t remaining_size = total_size;
+    size_t current_offset = 0;
+    
+    // 保存原始内存策略（按你的原代码）
+    struct bitmask* orig_mask = numa_get_membind();
+    
+    for (int node_id = 0; node_id < num_nodes && remaining_size > 0; node_id++) {
+        size_t node_chunk;
+        
+        if (node_id == num_nodes - 1) {
+            node_chunk = remaining_size;
+        } else {
+            node_chunk = base_chunk_size;
+            node_chunk = std::min(node_chunk, remaining_size);
+        }
+        
+        if (node_chunk == 0) continue;
+        
+        // --- 为每个 block 准备 nodemask ---
+        struct bitmask* nodemask = numa_allocate_nodemask();
+        numa_bitmask_setbit(nodemask, node_id);
+
+        // 先尝试在目标节点分配一个临时 phys_mem（可用于初始化内容）
+        // 注意：即使 phys_mem 分配在正确节点，我们也不直接把它 mmap 到映射上（那很复杂）；
+        // 我们使用 mbind + 写入触发映射在目标节点分配页面。
+        void* phys_mem = numa_alloc_onnode(node_chunk, node_id);
+        if (!phys_mem) {
+            fprintf(stderr, "[NUMA] Failed to numa_alloc_onnode %zu on node %d\n", node_chunk, node_id);
+            numa_free_nodemask(nodemask);
+            continue;
+        }
+
+        // 检查 phys_mem 的实际节点（用于调试）
+        int actual_node = -1;
+        if (get_mempolicy(&actual_node, NULL, 0, phys_mem, MPOL_F_NODE | MPOL_F_ADDR) == 0) {
+            if (actual_node != node_id) {
+                fprintf(stderr, "[NUMA] WARNING: numa_alloc_onnode returned node %d (requested %d)\n", actual_node, node_id);
+                // 继续也许有意义，我们后面会确保映射页分配到 node_id（通过 mbind + 写入）
+            }
+        }
+        
+        // 在我们提前创建的虚拟区上选择映射地址
+        void* mapping_addr = (char*)nbuf->mapped_base + current_offset;
+        
+        // 使用 mmap 创建映射（覆盖该范围）
+        void* result = mmap(mapping_addr, node_chunk, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (result == MAP_FAILED) {
+            perror("[NUMA] mmap failed");
+            numa_free(phys_mem, node_chunk);
+            numa_free_nodemask(nodemask);
+            continue;
+        }
+
+        // 关键修正：**先对该映射区域设置 mbind（绑定策略），
+        // 然后再写入数据以触发 page-fault，使页面在目标 node 分配。**
+        if (mbind(mapping_addr, node_chunk, MPOL_BIND, nodemask->maskp, nodemask->size, 0) == -1) {
+            perror("[NUMA] mbind (bind) failed");
+            // 不立即中止：有些系统允许策略设置失败，但写入可能仍按进程策略分配
+        }
+
+        // 现在触发页面在目标 node 分配：使用 memcpy 从 phys_mem（若有）或按页写入
+        // 使用页步进以避免一次性触发过大 swap 等问题
+        size_t page = sysconf(_SC_PAGESIZE);
+        if (phys_mem) {
+            // 推荐分块拷贝（避免一次性大拷贝导致不可控行为）
+            size_t copied = 0;
+            const size_t chunk_step = 4 * 1024 * 1024; // 4MB per loop (可调整)
+            while (copied < node_chunk) {
+                size_t this_copy = std::min(chunk_step, node_chunk - copied);
+                memcpy((char*)mapping_addr + copied, (char*)phys_mem + copied, this_copy);
+                copied += this_copy;
+            }
+        } else {
+            // 没有 phys_mem 时，直接逐页写零以触发分配
+            volatile char* p = (volatile char*)mapping_addr;
+            for (size_t off = 0; off < node_chunk; off += page) {
+                p[off] = 0;
+            }
+        }
+
+        // 可选：强验证刚才分配的页面所在节点（调试用）
+        int mapped_node = -1;
+        if (get_mempolicy(&mapped_node, NULL, 0, mapping_addr, MPOL_F_NODE | MPOL_F_ADDR) == 0) {
+            fprintf(stderr, "[NUMA] After bind+touch: block for node %d at %p reported on node %d\n",
+                    node_id, mapping_addr, mapped_node);
+        } else {
+            // get_mempolicy 失败也无碍（只是调试信息）
+        }
+
+        fprintf(stderr, "[NUMA] Allocated block %zu bytes intended for node %d at %p (mapping)\n",
+                node_chunk, node_id, mapping_addr);
+
+        // 释放临时 phys_mem（我们已把内容复制到映射上）
+        numa_free(phys_mem, node_chunk);
+        numa_free_nodemask(nodemask);
+
+        nbuf->node_allocs.push_back(mapping_addr);
+        nbuf->node_sizes.push_back(node_chunk);
+        
+        current_offset += node_chunk;
+        remaining_size -= node_chunk;
+    }
+    
+    // 恢复原始内存策略
+    numa_set_membind(orig_mask);
+    numa_free_nodemask(orig_mask);
+    
+    fprintf(stderr, "[NUMA] Buffer allocation completed\n");
+    
+    // 验证最终内存分布
+    for (int i = 0; i < num_nodes; i++) {
+        if (i < (int)nbuf->node_allocs.size()) {
+            void* addr = nbuf->node_allocs[i];
+            int node;
+            if (get_mempolicy(&node, NULL, 0, addr, MPOL_F_NODE | MPOL_F_ADDR) == 0) {
+                fprintf(stderr, "[NUMA] Verification: Block %d at %p is on node %d\n", i, addr, node);
+            }
+        }
+    }
+    
+    return ggml_backend_buffer_init(buft, numa_buffer_i, nbuf, total_size);
 }
+
 
 static const char * numa_buft_name(const ggml_backend_buffer_type_t) { return "NUMA"; }
 static size_t numa_buft_get_alignment(ggml_backend_buffer_type_t buft) {

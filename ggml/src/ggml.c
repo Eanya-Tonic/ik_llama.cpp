@@ -51,14 +51,6 @@
 #endif
 
 #ifdef GGML_NUMA
-// 内部线程安全版
-bool ggml_compute_forward_wrapper_multi(struct ggml_tensor * tensor,
-                                        int ith, int nth,
-                                        void * wdata, size_t wsize);
-
-// 单线程兼容版
-bool ggml_compute_forward_wrapper_simple(struct ggml_tensor * tensor);
-
 // 官方屏障结构前向声明
 struct ggml_compute_state_shared;
 
@@ -20788,31 +20780,6 @@ static bool ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 }
 
 #ifdef GGML_NUMA
-// 线程安全版：每个线程传入自己的 ith / nth / work buffer
-bool ggml_compute_forward_wrapper_multi(
-        struct ggml_tensor * tensor,
-        int ith, int nth,
-        void * wdata, size_t wsize) {
-    struct ggml_compute_params params = {
-        .ith   = ith,
-        .nth   = nth,
-        .wsize = wsize,
-        .wdata = wdata,
-        .shared = NULL,
-    };
-    return ggml_compute_forward(&params, tensor, NULL);
-}
-
-// 如果调用处懒得带 buffer，也可以走公共池（见下）
-__thread void * numa_per_thread_buf = NULL;
-__thread size_t numa_per_thread_size = 0;
-
-bool ggml_compute_forward_wrapper_simple(struct ggml_tensor * tensor) {
-    int ith = 0;   // 单线程 fallback，保持兼容
-    int nth = 1;
-    return ggml_compute_forward_wrapper_multi(tensor, ith, nth, NULL, 0);
-}
-
 bool ggml_compute_forward_pool(
         struct ggml_tensor * tensor,
         int ith, int nth,
